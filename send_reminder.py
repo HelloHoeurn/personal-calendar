@@ -1,152 +1,377 @@
+
 import json
 import os
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+import time
 import urllib.request
 import urllib.parse
+import urllib.error
 
-# ---------------------------------------------------------------------------
-# Personal schedule reminder bot (Telegram + GitHub Actions)
-#
-# Sends two kinds of message:
-#   1. A once-per-day 6 AM full-day overview (idempotent via a state file).
-#   2. Optional "5 minutes before" alerts for each upcoming activity.
-#
-# Both are driven by schedule.json, so editing the schedule is the only thing
-# you ever need to do to change what the bot says. Times are Indochina Time
-# (ICT / UTC+7).
-# ---------------------------------------------------------------------------
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-STATE_FILE = 'last_sent_date.txt'
-LOCAL_TZ = ZoneInfo("Asia/Bangkok")
 
-# How many minutes before an activity to send its heads-up alert.
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+STATE_FILE = "reminder_state.json"
+
+LOCAL_TZ = ZoneInfo("Asia/Phnom_Penh")
+
 ALERT_LEAD_MINUTES = 5
-# Only fire a per-activity alert if this run lands within this many minutes of
-# the intended alert time. GitHub Actions cron drift means "run every 5 min"
-# ticks don't land exactly, so we allow a small window on either side.
-ALERT_MATCH_TOLERANCE_MINUTES = 5
 
-# Titles we never bother sending a heads-up for (routine / passive blocks).
-ALERT_SKIP_TITLES = {"Sleep"}
+# Allow delayed GitHub Actions execution.
+ALERT_WINDOW_MINUTES = 10
+
+# Daily overview delivery window.
+OVERVIEW_START_HOUR = 6
+OVERVIEW_END_HOUR = 12
+
+ALERT_SKIP_TITLES = {"sleep"}
+
+TELEGRAM_MAX_ATTEMPTS = 3
+TELEGRAM_TIMEOUT = 20
 
 
-# ----------------------------------------------------------------------------
-# Load schedule + current time
-# ----------------------------------------------------------------------------
-with open('schedule.json', 'r') as f:
-    schedule = json.load(f)
+# ============================================================
+# CURRENT TIME
+# ============================================================
 
 now = datetime.now(LOCAL_TZ)
-today = now.strftime('%A')
-today_date_str = now.strftime('%Y-%m-%d')
 
-is_manual_run = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+today = now.strftime("%A")
+today_date = now.strftime("%Y-%m-%d")
+
+is_manual_run = (
+    os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+)
+
+print(f"Current ICT time: {now.isoformat()}")
+print(f"Today: {today}")
+
+
+# ============================================================
+# LOAD SCHEDULE
+# ============================================================
+
+with open("schedule.json", "r", encoding="utf-8") as f:
+    schedule = json.load(f)
 
 
 def get_events_for(day_name):
+
     for day_data in schedule:
-        if day_data.get('day', '').lower() == day_name.lower():
-            return day_data.get('events', [])
+
+        if day_data.get("day", "").lower() == day_name.lower():
+
+            return day_data.get("events", [])
+
     return []
 
 
 today_events = get_events_for(today)
 
 
-# ----------------------------------------------------------------------------
-# Telegram
-# ----------------------------------------------------------------------------
-def send_telegram_message(text):
-    bot_token = os.environ.get('TELEGRAM_BOT_TOKEN')
-    chat_id = os.environ.get('TELEGRAM_CHAT_ID')
-    if not (bot_token and chat_id):
-        print("Error: Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID.")
-        return
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = urllib.parse.urlencode({
-        'chat_id': chat_id,
-        'text': text,
-        'parse_mode': 'Markdown'
-    }).encode('utf-8')
-    req = urllib.request.Request(url, data=payload)
-    with urllib.request.urlopen(req) as response:
-        print("Message sent successfully!")
+# ============================================================
+# LOAD DELIVERY STATE
+# ============================================================
 
-
-# ----------------------------------------------------------------------------
-# Helpers
-# ----------------------------------------------------------------------------
-def parse_start_time(time_str):
-    """'07:00 - 12:00' -> datetime today at 07:00 (ICT)."""
-    start = time_str.split('-')[0].strip()
-    hh, mm = map(int, start.split(':'))
-    return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-
-
-def build_overview():
-    msg = f"\U0001F305 *Good Morning! Here is your full schedule for {today}:*\n\n"
-    for event in today_events:
-        msg += f"\u2022 *{event['time']}*: {event['title']}\n"
-    return msg
-
-
-# ----------------------------------------------------------------------------
-# 1. Manual test run — show today's full schedule, don't touch daily state
-# ----------------------------------------------------------------------------
-if is_manual_run:
-    test_msg = f"\u2705 *Bot Test Successful!*\n\nActive for *{today}*.\n\n"
-    test_msg += "\U0001F4CB *Today's Full Schedule:*\n\n"
-    for event in today_events:
-        test_msg += f"\u2022 *{event['time']}*: {event['title']}\n"
-    send_telegram_message(test_msg)
-    raise SystemExit(0)
-
-
-# ----------------------------------------------------------------------------
-# 2. 6 AM full-day overview (once per day, idempotent via state file)
-#
-# GitHub Actions cron can run well after its nominal minute, so the workflow
-# ticks across the whole 6 AM hour and the state file guarantees exactly one
-# overview per day even if several ticks land in that hour.
-# ----------------------------------------------------------------------------
-already_sent_today = False
 if os.path.exists(STATE_FILE):
-    with open(STATE_FILE, 'r') as f:
-        already_sent_today = f.read().strip() == today_date_str
 
-if now.hour == 6 and not already_sent_today:
-    send_telegram_message(build_overview())
-    with open(STATE_FILE, 'w') as f:
-        f.write(today_date_str)
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        state = json.load(f)
+
+else:
+
+    state = {
+        "overview_date": None,
+        "alerts_sent": []
+    }
+
+
+state.setdefault("overview_date", None)
+state.setdefault("alerts_sent", [])
+
+state_changed = False
+
+
+# ============================================================
+# SAVE STATE
+# ============================================================
+
+def save_state():
+
+    temp_file = STATE_FILE + ".tmp"
+
+    with open(temp_file, "w", encoding="utf-8") as f:
+
+        json.dump(state, f, indent=2, ensure_ascii=False)
+
+    os.replace(temp_file, STATE_FILE)
+
     print("STATE_UPDATED=true")
 
 
-# ----------------------------------------------------------------------------
-# 3. "5 minutes before" per-activity alerts
-#
-# For each event, the intended alert time is (start - ALERT_LEAD_MINUTES).
-# If the current run lands within ALERT_MATCH_TOLERANCE_MINUTES of that time,
-# we fire the heads-up. Because ticks are sparse (every 5 min) and the window
-# is small, each activity realistically gets at most one alert. The 6 AM
-# overview is the authoritative daily message; these are best-effort nudges.
-# ----------------------------------------------------------------------------
-for event in today_events:
-    title = event['title']
-    if title in ALERT_SKIP_TITLES:
-        continue
-    try:
-        start_dt = parse_start_time(event['time'])
-    except (ValueError, IndexError):
-        continue
+# ============================================================
+# TELEGRAM MESSAGE DELIVERY
+# ============================================================
 
-    alert_dt = start_dt - timedelta(minutes=ALERT_LEAD_MINUTES)
-    delta_minutes = abs((now - alert_dt).total_seconds()) / 60.0
+def send_telegram_message(message):
 
-    if delta_minutes <= ALERT_MATCH_TOLERANCE_MINUTES:
-        start_str = event['time'].split('-')[0].strip()
-        alert_msg = (
-            f"\u23F0 *Up next in {ALERT_LEAD_MINUTES} min* ({start_str})\n\n"
-            f"\u27A1\uFE0F {title}"
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+
+    if not bot_token or not chat_id:
+
+        raise RuntimeError(
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
         )
-        send_telegram_message(alert_msg)
+
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{bot_token}/sendMessage"
+    )
+
+    payload = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": message
+    }).encode("utf-8")
+
+    for attempt in range(1, TELEGRAM_MAX_ATTEMPTS + 1):
+
+        try:
+
+            request = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded"
+                },
+                method="POST"
+            )
+
+            with urllib.request.urlopen(
+                request,
+                timeout=TELEGRAM_TIMEOUT
+            ) as response:
+
+                result = json.loads(
+                    response.read().decode("utf-8")
+                )
+
+            if result.get("ok") is not True:
+
+                raise RuntimeError(
+                    f"Telegram API rejected message: {result}"
+                )
+
+            message_id = (
+                result.get("result", {}).get("message_id")
+            )
+
+            print(
+                f"TELEGRAM_SENT=true message_id={message_id}"
+            )
+
+            return True
+
+        except Exception as error:
+
+            print(
+                f"Telegram attempt {attempt}/"
+                f"{TELEGRAM_MAX_ATTEMPTS} failed: {error}"
+            )
+
+            if attempt == TELEGRAM_MAX_ATTEMPTS:
+
+                raise RuntimeError(
+                    "Telegram delivery failed after all retries"
+                ) from error
+
+            time.sleep(attempt * 3)
+
+    return False
+
+
+# ============================================================
+# MESSAGE BUILDERS
+# ============================================================
+
+def build_overview():
+
+    lines = [
+        f"🌅 Good Morning! Your full schedule for {today}:",
+        ""
+    ]
+
+    for event in today_events:
+
+        lines.append(
+            f"• {event['time']}: {event['title']}"
+        )
+
+    if not today_events:
+
+        lines.append("No activities scheduled today.")
+
+    return "\n".join(lines)
+
+
+def parse_start_time(time_str):
+
+    start = time_str.split("-", 1)[0].strip()
+
+    hh, mm = map(int, start.split(":"))
+
+    return now.replace(
+        hour=hh,
+        minute=mm,
+        second=0,
+        microsecond=0
+    )
+
+
+# ============================================================
+# 1. MANUAL TEST
+# ============================================================
+
+if is_manual_run:
+
+    test_message = (
+        "✅ Bot Test Successful!\n\n"
+        f"Active for {today}.\n\n"
+        "📋 Today's Full Schedule:\n\n"
+        + build_overview()
+    )
+
+    send_telegram_message(test_message)
+
+    print("MANUAL_TEST_COMPLETED=true")
+
+    raise SystemExit(0)
+
+
+# ============================================================
+# 2. DAILY OVERVIEW
+# ============================================================
+
+overview_start = now.replace(
+    hour=OVERVIEW_START_HOUR,
+    minute=0,
+    second=0,
+    microsecond=0
+)
+
+overview_end = now.replace(
+    hour=OVERVIEW_END_HOUR,
+    minute=0,
+    second=0,
+    microsecond=0
+)
+
+
+if (
+    overview_start <= now < overview_end
+    and state["overview_date"] != today_date
+):
+
+    print("Sending daily overview...")
+
+    # Save state only after Telegram confirms delivery.
+    send_telegram_message(build_overview())
+
+    state["overview_date"] = today_date
+
+    state_changed = True
+
+    save_state()
+
+    print("OVERVIEW_SENT=true")
+
+
+# ============================================================
+# 3. ACTIVITY ALERTS
+# ============================================================
+
+for event in today_events:
+
+    title = event.get("title", "").strip()
+
+    event_time = event.get("time", "").strip()
+
+    if not title or not event_time:
+
+        print(f"Skipping invalid event: {event}")
+
+        continue
+
+    if title.casefold() in ALERT_SKIP_TITLES:
+
+        continue
+
+    try:
+
+        start_dt = parse_start_time(event_time)
+
+    except (ValueError, IndexError):
+
+        print(f"Invalid event time: {event_time}")
+
+        continue
+
+    alert_dt = start_dt - timedelta(
+        minutes=ALERT_LEAD_MINUTES
+    )
+
+    alert_key = (
+        f"{today_date}|{event_time}|{title}"
+    )
+
+    # Already sent?
+    if alert_key in state["alerts_sent"]:
+
+        continue
+
+    elapsed = now - alert_dt
+
+    # Only send within the allowed delivery window.
+    if not (
+        timedelta(0)
+        <= elapsed
+        <= timedelta(minutes=ALERT_WINDOW_MINUTES)
+    ):
+
+        continue
+
+    print(f"Sending activity alert: {title}")
+
+    start_str = event_time.split("-", 1)[0].strip()
+
+    alert_message = (
+        f"⏰ Up next in {ALERT_LEAD_MINUTES} minutes!\n\n"
+        f"➡️ {title}\n"
+        f"Start time: {start_str}"
+    )
+
+    # If sending fails, Python stops and does not record the alert.
+    send_telegram_message(alert_message)
+
+    # Record only confirmed deliveries.
+    state["alerts_sent"].append(alert_key)
+
+    state_changed = True
+
+    save_state()
+
+    print(f"ALERT_RECORDED=true title={title}")
+
+
+# ============================================================
+# 4. COMPLETION
+# ============================================================
+
+if not state_changed:
+
+    print("NO_NEW_NOTIFICATIONS=true")
+
+print(f"RUN_COMPLETED=true time={now.isoformat()}")
